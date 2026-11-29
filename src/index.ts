@@ -27,6 +27,7 @@ import otpRoutes from './routes/otp';
 import referralRoutes from './routes/referrals';
 import imageRoutes from './routes/images';
 import testRoutes from './routes/tests';
+import eventRoutes from './routes/events';
 import publicTestRoutes from './routes/publicTests';
 
 // Add with other routes:
@@ -170,6 +171,7 @@ app.use('/api/otp', otpRoutes);
 app.use('/api/referrals', referralRoutes);
 app.use('/api/images', imageRoutes);
 app.use('/api/tests', testRoutes);
+app.use('/api/events', eventRoutes);
 // ─────────────────────────────────────────
 // ERROR HANDLING
 // ─────────────────────────────────────────

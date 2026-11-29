@@ -312,6 +312,9 @@ router.get(
       internalUsers,
       internalPapers,
       internalExports,
+      pdfLogs,
+      funnelPairs,
+      funnelSince,
     ] = await Promise.all([
       prisma.user.findMany({
         where: customerWhere,
@@ -356,6 +359,17 @@ router.get(
       prisma.user.count({ where: internalWhere }),
       prisma.paper.count({ where: { user: internalWhere } }),
       prisma.export.count({ where: { user: internalWhere } }),
+      // PDFs are made in the browser; the app reports each one (see routes/events.ts)
+      prisma.usageLog.findMany({
+        where: { action: 'paper_exported', user: customerWhere },
+        select: { userId: true, createdAt: true, metadata: true },
+      }),
+      // who reached each step of the paper-making journey
+      prisma.usageLog.groupBy({
+        by: ['action', 'userId'],
+        where: { action: { startsWith: 'funnel_' }, user: customerWhere },
+      }),
+      prisma.usageLog.aggregate({ where: { action: { startsWith: 'funnel_' } }, _min: { createdAt: true } }),
     ]);
 
     // ── per-user facts ──
@@ -367,6 +381,13 @@ router.get(
       const list = exportsBy.get(e.userId) || [];
       list.push(e.createdAt);
       exportsBy.set(e.userId, list);
+    }
+    for (const l of pdfLogs) {
+      const fmt = (l.metadata as { format?: string } | null)?.format;
+      if (fmt !== 'PDF') continue; // Word exports are already counted from the exports table
+      const list = exportsBy.get(l.userId) || [];
+      list.push(l.createdAt);
+      exportsBy.set(l.userId, list);
     }
     const activeIds30 = new Set<string>(recentUsage.map(u => u.userId));
     const activeIds7 = new Set<string>(recentUsage.filter(u => u.createdAt >= d7).map(u => u.userId));
@@ -517,7 +538,7 @@ router.get(
       data: {
         generatedAt: now,
         exportTrackingNote:
-          'Only DOCX exports are recorded on the server. PDF exports happen in the browser and are not counted.',
+          'Word exports are always counted. PDF exports are counted from the day PDF tracking was added; earlier PDF exports are not in the data.',
         customers: {
           registered,
           papers: customerPapers,
@@ -531,6 +552,20 @@ router.get(
         active,
         weeklyCohorts: weeks,
         signals,
+        journey: {
+          since: funnelSince._min.createdAt,
+          steps: [
+            ['funnel_upload_started', 'Started an upload'],
+            ['funnel_upload_done', 'Finished processing'],
+            ['funnel_builder_opened', 'Opened the editor'],
+            ['funnel_template_continued', 'Chose a template'],
+            ['funnel_details_saved', 'Saved exam details'],
+          ].map(([key, label]) => ({
+            key,
+            label,
+            users: new Set(funnelPairs.filter(p => p.action === key).map(p => p.userId)).size,
+          })),
+        },
         neverCreatedTotal: neverCreated.count,
       },
     });
