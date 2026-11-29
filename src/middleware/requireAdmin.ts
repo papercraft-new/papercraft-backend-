@@ -1,6 +1,6 @@
 import { Request, Response, NextFunction } from 'express';
 
-const SUPER_ADMIN_EMAIL = 'admin@papercraft.ai';
+const ADMIN_EMAILS = ['admin@papercraft.ai', 'papercraft271@gmail.com'];
 
 export function requireAdmin(req: Request, res: Response, next: NextFunction) {
   const user = (req as any).user;
@@ -9,8 +9,7 @@ export function requireAdmin(req: Request, res: Response, next: NextFunction) {
     return res.status(401).json({ success: false, error: 'Not authenticated' });
   }
 
-  // Only admin@papercraft.ai can access admin routes
-  if (user.email !== SUPER_ADMIN_EMAIL) {
+  if (!ADMIN_EMAILS.includes(String(user.email).toLowerCase())) {
     return res.status(403).json({
       success: false,
       error: 'Access denied. Admin only.',
