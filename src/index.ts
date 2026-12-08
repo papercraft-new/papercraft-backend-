@@ -9,6 +9,7 @@ import { errorHandler } from './middleware/errorHandler';
 import { checkSubscription } from './middleware/checkSubscription';
 import { expireStaleReferrals } from './services/referralService';
 import { sweepExpiredAttempts } from './services/examService';
+import { expireDueSubscriptions } from './services/subscriptionService';
 import * as cron from 'node-cron';
 import { logger } from './utils/logger';
 import { prisma } from './utils/prisma';
@@ -192,6 +193,13 @@ cron.schedule('0 0 1 * *', async () => {
 cron.schedule('* * * * *', () => {
   sweepExpiredAttempts().catch(err => logger.error('Attempt sweep cron failed:', err));
 });
+
+// ── Daily: move paid accounts whose period has ended back to the Free plan ──
+cron.schedule('30 0 * * *', () => {
+  expireDueSubscriptions().catch(err => logger.error('Subscription expiry cron failed:', err));
+});
+// ...and once at start-up, so accounts that expired while nobody was checking are corrected right away
+expireDueSubscriptions().catch(err => logger.error('Subscription expiry start-up check failed:', err));
 
 // ── Daily: expire referrals that have sat PENDING past their 90-day window ──
 cron.schedule('0 1 * * *', async () => {

@@ -1,52 +1,29 @@
 import { Request, Response, NextFunction } from 'express';
-import { prisma } from '../utils/prisma';
+import jwt from 'jsonwebtoken';
 import { logger } from '../utils/logger';
+import { downgradeIfExpired } from '../services/subscriptionService';
+import type { JwtPayload } from '../types';
 
-// Simple in-memory cache: only check once per user per 5 minutes
-const lastChecked = new Map<string, number>();
-const CACHE_MS = 5 * 60 * 1000; // 5 minutes
-
-// Runs on every authenticated request
-// If subscription has expired → downgrade to FREE automatically
-export async function checkSubscription(req: Request, res: Response, next: NextFunction) {
+// Runs before the API routes. Each route does its own login check (authenticate), which has not run
+// yet at this point, so req.user is empty here. Read the user from the token directly, otherwise
+// nobody is ever recognised and expired plans never go back to Free.
+export async function checkSubscription(req: Request, _res: Response, next: NextFunction) {
   try {
-    const userId = (req as any).user?.userId;
-    if (!userId) return next();
-
-    // Skip if checked recently
-    const last = lastChecked.get(userId) || 0;
-    if (Date.now() - last < CACHE_MS) return next();
-    lastChecked.set(userId, Date.now());
-
-    const sub = await prisma.subscription.findUnique({
-      where: { userId },
-      include: { plan: true },
-    });
-
-    if (!sub || sub.plan.type === 'FREE') return next();
-
-    const now = new Date();
-    const expired = sub.currentPeriodEnd && new Date(sub.currentPeriodEnd) < now;
-
-    if (expired) {
-      // Find FREE plan
-      const freePlan = await prisma.plan.findFirst({ where: { type: 'FREE' } });
-      if (freePlan) {
-        await prisma.subscription.update({
-          where: { userId },
-          data: {
-            planId: freePlan.id,
-            status: 'EXPIRED',
-            papersUsedThisMonth: 0,
-          },
-        });
-        logger.info(`Subscription expired for user ${userId} — downgraded to FREE`);
+    let userId: string | undefined = (req as any).user?.userId;
+    if (!userId) {
+      const header = req.headers.authorization;
+      if (header && header.startsWith('Bearer ')) {
+        try {
+          userId = (jwt.verify(header.slice(7), process.env.JWT_SECRET!) as JwtPayload).userId;
+        } catch {
+          // bad or expired token: the route's own login check will answer that
+        }
       }
     }
+    if (userId) await downgradeIfExpired(userId);
   } catch (err) {
-    // Non-critical — never block the request
+    // Non-critical: never block the request
     logger.warn('checkSubscription error:', err);
   }
-
   next();
 }
