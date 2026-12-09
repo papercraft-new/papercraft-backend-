@@ -7,6 +7,7 @@ import { authenticate } from '../middleware/authenticate';
 import { asyncHandler } from '../middleware/asyncHandler';
 import { uploadToCloudinary } from '../utils/cloudinary';
 import { allowedImageHosts } from '../utils/imageFetch';
+import { signToken, endAllSessions } from '../utils/session';
 import multer from 'multer';
 
 const router = Router();
@@ -54,14 +55,18 @@ router.get(
 router.patch(
   '/profile',
   [
-    body('name').optional().trim().isLength({ min: 2, max: 80 }),
+    body('name').optional().trim().isLength({ min: 2, max: 80 }).withMessage('Name must be 2 to 80 characters'),
     body('currentPassword').optional().isString(),
-    body('newPassword').optional().isLength({ min: 8 }),
+    body('newPassword')
+      .optional()
+      .isLength({ min: 8 }).withMessage('New password must be at least 8 characters')
+      .matches(/[A-Z]/).withMessage('New password needs an uppercase letter')
+      .matches(/[0-9]/).withMessage('New password needs a number'),
   ],
   asyncHandler(async (req: Request, res: Response) => {
     const errors = validationResult(req);
     if (!errors.isEmpty()) {
-      return res.status(400).json({ success: false, errors: errors.array() });
+      return res.status(400).json({ success: false, error: errors.array()[0].msg, errors: errors.array() });
     }
 
     const userId = (req as any).user.userId;
@@ -94,7 +99,14 @@ router.patch(
       select: { id: true, email: true, name: true, avatarUrl: true, role: true },
     });
 
-    res.json({ success: true, data: updated, message: 'Profile updated successfully' });
+    // A new password signs every other device out; this device gets a fresh token and stays in
+    let token: string | undefined;
+    if (newPassword) {
+      await endAllSessions(userId);
+      token = signToken({ userId, email: updated.email, role: updated.role });
+    }
+
+    res.json({ success: true, data: updated, ...(token ? { token } : {}), message: 'Profile updated successfully' });
   })
 );
 

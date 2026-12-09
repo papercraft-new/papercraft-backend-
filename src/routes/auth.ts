@@ -9,10 +9,25 @@ import { sendEmail, getTransporter } from '../utils/email';
 import { logger } from '../utils/logger';
 import { asyncHandler } from '../middleware/asyncHandler';
 import { authenticate } from '../middleware/authenticate';
+import { signToken, endAllSessions } from '../utils/session';
+import { canSend, issueCode, sendCodeEmail } from '../services/otpService';
 import type { JwtPayload } from '../types';
 import crypto from 'crypto';
 
 const router = Router();
+
+// ─────────────────────────────────────────
+// EMAIL VERIFICATION RULE
+// ─────────────────────────────────────────
+// Accounts made before EMAIL_VERIFY_REQUIRED_FROM keep working without verifying (so current teachers are
+// not locked out). Set it to "all" to require verification from everyone.
+function mustVerifyEmail(createdAt: Date): boolean {
+  const setting = (process.env.EMAIL_VERIFY_REQUIRED_FROM || '2026-12-09T00:00:00Z').trim();
+  if (setting.toLowerCase() === 'all') return true;
+  const from = new Date(setting);
+  if (isNaN(from.getTime())) return true;
+  return createdAt >= from;
+}
 
 // ─────────────────────────────────────────
 // RATE LIMITER
@@ -42,118 +57,36 @@ router.post(
 
     const { email, password, name, ref } = req.body;
 
-    const existingUser = await prisma.user.findUnique({ where: { email } });
+    const existingUser = await prisma.user.findUnique({ where: { email }, select: { id: true } });
     if (existingUser) {
-      return res.status(409).json({ success: false, error: 'Email already registered' });
+      return res.status(409).json({ success: false, error: 'Email already registered. Please sign in.' });
     }
 
-    const passwordHash = await bcrypt.hash(password, 12);
+    const gate = canSend(email);
+    if (!gate.ok) {
+      return res.status(429).json({ success: false, error: `A code was just sent. Please wait ${gate.waitSec}s and try again.` });
+    }
 
-    // Validate referrer exists before attaching — invalid/garbage ref codes are silently ignored
+    // Validate referrer exists before attaching; invalid/garbage ref codes are silently ignored
     let referrerId: string | null = null;
     if (ref && typeof ref === 'string') {
       const referrer = await prisma.user.findUnique({ where: { id: ref }, select: { id: true } });
       if (referrer) referrerId = referrer.id;
     }
 
-    const user = await prisma.user.create({
-      data: {
-        email,
-        name,
-        passwordHash,
-        ...(referrerId ? { referredBy: referrerId } : {}),
-        subscription: {
-          create: {
-            planId: await getFreePlanId(),
-            status: 'ACTIVE',
-            currentPeriodStart: new Date(),
-            currentPeriodEnd: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
-          },
-        },
-      },
-      select: {
-        id: true,
-        email: true,
-        name: true,
-        role: true,
-        avatarUrl: true,
-      },
-    });
+    // Nothing becomes an account yet: the details wait (password already hashed) until the code is entered.
+    const passwordHash = await bcrypt.hash(password, 12);
+    const code = await issueCode(email, { name, passwordHash, referredBy: referrerId });
+    void sendCodeEmail(email, name, code); // in the background, so this page does not wait for the email
 
-    // Create the PENDING referral record — no reward yet, only fires on real payment later
-    if (referrerId) {
-      try {
-        await createPendingReferral(referrerId, user.id, user.email);
-      } catch (err) {
-        logger.warn('createPendingReferral failed during registration:', err);
-      }
-    }
+    logger.info(`Sign-up started, waiting for email verification: ${email}`);
 
-    const token = signToken({ userId: user.id, email: user.email, role: user.role });
-
-    // Generate OTP
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
-    const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
-
-    await (prisma as any).emailOtp.deleteMany({ where: { email } });
-    await (prisma as any).emailOtp.create({
-      data: {
-        id: crypto.randomUUID(),
-        email,
-        otp,
-        expiresAt,
-        verified: false,
-      },
-    });
-
-    // Send OTP email
-    try {
-      await getTransporter().sendMail({
-        from: `"Paptrix" <${process.env.SMTP_USER}>`,
-        to: email,
-        subject: 'Verify your Paptrix account',
-        html: `
-          <div style="font-family:Arial,sans-serif;max-width:500px;margin:0 auto;padding:20px">
-            <h1 style="color:#2563eb;text-align:center">📋 Paptrix</h1>
-            <div style="background:#f8fafc;border-radius:12px;padding:24px;text-align:center">
-              <h2>Welcome ${name}! Verify your email</h2>
-              <p style="color:#64748b">Your verification code:</p>
-              <div style="
-                background:#2563eb;
-                color:white;
-                font-size:36px;
-                font-weight:bold;
-                letter-spacing:8px;
-                padding:16px 24px;
-                border-radius:8px;
-                margin:20px 0;
-                display:inline-block;
-              ">${otp}</div>
-              <p style="color:#64748b;font-size:14px">Expires in <strong>10 minutes</strong></p>
-            </div>
-          </div>
-        `,
-      });
-    } catch (emailErr) {
-      logger.warn('Failed to send verification email:', emailErr);
-    }
-
-    logger.info(`New user registered: ${email}`);
-
-    return res.status(201).json({
+    return res.status(200).json({
       success: true,
       data: {
-        user: {
-          id: user.id,
-          email: user.email,
-          name: user.name,
-          role: user.role,
-          avatarUrl: user.avatarUrl,
-          emailVerified: false,
-        },
-        token,
         requiresVerification: true,
-        message: 'Account created. Please verify your email.',
+        email,
+        message: 'We sent a 6-digit code to your email.',
       },
     });
   })
@@ -195,6 +128,19 @@ router.post(
       return res.status(401).json({ success: false, error: 'Invalid credentials' });
     }
 
+    if (!user.emailVerified && mustVerifyEmail(user.createdAt)) {
+      if (canSend(user.email).ok) {
+        const code = await issueCode(user.email);
+        void sendCodeEmail(user.email, user.name, code);
+      }
+      return res.status(403).json({
+        success: false,
+        code: 'EMAIL_NOT_VERIFIED',
+        email: user.email,
+        error: 'Please verify your email to continue. We sent you a new code.',
+      });
+    }
+
     await prisma.user.update({ where: { id: user.id }, data: { lastLoginAt: new Date() } });
 
     const token = signToken({ userId: user.id, email: user.email, role: user.role });
@@ -219,12 +165,16 @@ router.post(
 router.post(
   '/google',
   asyncHandler(async (req: Request, res: Response) => {
-    const { googleToken } = req.body;
+    const { googleToken, ref } = req.body;
+    const googleClientId = process.env.GOOGLE_CLIENT_ID;
+    if (!googleClientId) {
+      return res.status(503).json({ success: false, error: 'Google sign-in is not set up yet.' });
+    }
     if (!googleToken) {
       return res.status(400).json({ success: false, error: 'Google token required' });
     }
 
-    const googleRes = await fetch(`https://oauth2.googleapis.com/tokeninfo?id_token=${googleToken}`);
+    const googleRes = await fetch(`https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(String(googleToken))}`);
     if (!googleRes.ok) {
       return res.status(401).json({ success: false, error: 'Invalid Google token' });
     }
@@ -234,9 +184,17 @@ router.post(
       email: string;
       name: string;
       picture: string;
+      aud?: string;
+      email_verified?: string | boolean;
     };
 
-    const { sub: googleId, email, name, picture: avatarUrl } = googleData;
+    // The login must have been made for THIS app, and Google must have verified the email
+    if (googleData.aud !== googleClientId || String(googleData.email_verified) !== 'true') {
+      return res.status(401).json({ success: false, error: 'Invalid Google token' });
+    }
+
+    const { sub: googleId, email: rawEmail, name, picture: avatarUrl } = googleData;
+    const email = String(rawEmail).toLowerCase();
 
     let user = await prisma.user.findUnique({ where: { googleId } });
 
@@ -245,9 +203,20 @@ router.post(
       if (user) {
         user = await prisma.user.update({
           where: { id: user.id },
-          data: { googleId, avatarUrl: avatarUrl || user.avatarUrl },
+          data: {
+            googleId,
+            avatarUrl: avatarUrl || user.avatarUrl,
+            emailVerified: true,
+            // an account that was never verified may have been started by someone else: drop its password
+            ...(user.emailVerified ? {} : { passwordHash: null }),
+          },
         });
       } else {
+        let referrerId: string | null = null;
+        if (ref && typeof ref === 'string') {
+          const referrer = await prisma.user.findUnique({ where: { id: ref }, select: { id: true } });
+          if (referrer) referrerId = referrer.id;
+        }
         user = await prisma.user.create({
           data: {
             email,
@@ -255,6 +224,7 @@ router.post(
             googleId,
             avatarUrl,
             emailVerified: true,
+            ...(referrerId ? { referredBy: referrerId } : {}),
             subscription: {
               create: {
                 planId: await getFreePlanId(),
@@ -265,6 +235,13 @@ router.post(
             },
           },
         });
+        if (referrerId) {
+          try {
+            await createPendingReferral(referrerId, user.id, user.email);
+          } catch (err) {
+            logger.warn('createPendingReferral failed during Google sign-up:', err);
+          }
+        }
       }
     }
 
@@ -287,7 +264,7 @@ router.get(
   '/me',
   authenticate,
   asyncHandler(async (req: Request, res: Response) => {
-    const user = await prisma.user.findUnique({
+    const found = await prisma.user.findUnique({
       where: { id: (req as any).user.userId },
       select: {
         id: true,
@@ -296,6 +273,7 @@ router.get(
         role: true,
         avatarUrl: true,
         emailVerified: true,
+        passwordHash: true,
         createdAt: true,
         subscription: { include: { plan: true } },
         institution: true,
@@ -303,11 +281,12 @@ router.get(
       },
     });
 
-    if (!user) {
+    if (!found) {
       return res.status(404).json({ success: false, error: 'User not found' });
     }
 
-    res.json({ success: true, data: user });
+    const { passwordHash, ...user } = found;
+    res.json({ success: true, data: { ...user, hasPassword: !!passwordHash } });
   })
 );
 
@@ -319,6 +298,21 @@ router.post(
   authenticate,
   asyncHandler(async (_req: Request, res: Response) => {
     res.json({ success: true, message: 'Logged out successfully' });
+  })
+);
+
+// ─────────────────────────────────────────
+// SIGN OUT OF ALL OTHER DEVICES
+// ─────────────────────────────────────────
+router.post(
+  '/logout-all',
+  authenticate,
+  asyncHandler(async (req: Request, res: Response) => {
+    const { userId, email, role } = (req as any).user as JwtPayload;
+    await endAllSessions(userId);
+    // this device stays signed in with a fresh token
+    const token = signToken({ userId, email, role });
+    res.json({ success: true, data: { token }, message: 'Signed out of all other devices' });
   })
 );
 
@@ -433,6 +427,7 @@ router.post(
       where: { id: resetRecord.userId },
       data: { passwordHash },
     });
+    await endAllSessions(resetRecord.userId);
 
     await prisma.passwordReset.update({
       where: { id: resetRecord.id },
@@ -448,11 +443,6 @@ router.post(
 // ─────────────────────────────────────────
 // HELPERS
 // ─────────────────────────────────────────
-function signToken(payload: JwtPayload): string {
-  return jwt.sign(payload, process.env.JWT_SECRET as string, {
-    expiresIn: process.env.JWT_EXPIRES_IN || '7d',
-  } as jwt.SignOptions);
-}
 
 async function getFreePlanId(): Promise<string> {
   const freePlan = await prisma.plan.findFirst({ where: { type: 'FREE' } });

@@ -95,6 +95,7 @@ model User {
   emailVerified Boolean   @default(false)
   isActive      Boolean   @default(true)
   lastLoginAt   DateTime?
+  tokensValidAfter DateTime?   // logins issued before this time stop working ("sign out of all devices")
   createdAt     DateTime  @default(now())
   updatedAt     DateTime  @updatedAt
 
@@ -415,6 +416,11 @@ model EmailOtp {
   expiresAt DateTime
   verified  Boolean  @default(false)
   createdAt DateTime @default(now())
+
+  // Sign-up details held here until the email is verified; the account is only created after that
+  name         String?
+  passwordHash String?
+  referredBy   String?
 
   @@map("email_otps")
   @@index([email])

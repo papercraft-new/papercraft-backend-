@@ -201,6 +201,13 @@ cron.schedule('30 0 * * *', () => {
 // ...and once at start-up, so accounts that expired while nobody was checking are corrected right away
 expireDueSubscriptions().catch(err => logger.error('Subscription expiry start-up check failed:', err));
 
+// ── Hourly: remove sign-up codes (and the details waiting with them) that are long expired ──
+cron.schedule('20 * * * *', () => {
+  prisma.emailOtp
+    .deleteMany({ where: { expiresAt: { lt: new Date(Date.now() - 60 * 60 * 1000) } } })
+    .catch(err => logger.error('Expired code cleanup failed:', err));
+});
+
 // ── Daily: expire referrals that have sat PENDING past their 90-day window ──
 cron.schedule('0 1 * * *', async () => {
   try {
