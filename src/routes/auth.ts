@@ -174,7 +174,19 @@ router.post(
       return res.status(400).json({ success: false, error: 'Google token required' });
     }
 
-    const googleRes = await fetch(`https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(String(googleToken))}`);
+    // Ask Google to check the login, but never wait forever. The time is logged so slowness can be traced.
+    const checkStarted = Date.now();
+    const abort = new AbortController();
+    const abortTimer = setTimeout(() => abort.abort(), 8000);
+    let googleRes: Awaited<ReturnType<typeof fetch>>;
+    try {
+      googleRes = await fetch(`https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(String(googleToken))}`, { signal: abort.signal });
+    } catch {
+      return res.status(504).json({ success: false, error: 'Could not reach Google. Please try again.' });
+    } finally {
+      clearTimeout(abortTimer);
+    }
+    logger.info(`Google token check took ${Date.now() - checkStarted}ms`);
     if (!googleRes.ok) {
       return res.status(401).json({ success: false, error: 'Invalid Google token' });
     }
